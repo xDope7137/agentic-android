@@ -3,7 +3,7 @@
 that one file; CLI flags override it.
 
 Two things matter most:
-  * provider  — which brain drives the phone (claude-cli / anthropic / openai)
+  * provider  — which brain drives the phone (claude-cli / codex-cli / anthropic / openai)
   * effort    — how hard it tries before asking you a question (0-5; cost knob)
 """
 
@@ -19,7 +19,7 @@ except ModuleNotFoundError:  # pragma: no cover
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_EFFORT = 3
-PROVIDERS = ("claude-cli", "anthropic", "openai", "ollama", "lmstudio")
+PROVIDERS = ("claude-cli", "codex-cli", "anthropic", "openai", "ollama", "lmstudio")
 
 # USD per 1 MILLION tokens, used for the cost estimate printed after a run.
 # Override or extend in agentic-android.toml under [pricing].
@@ -108,6 +108,12 @@ def persistence_block(effort: int, mode: str = "chat") -> str:
 class Config:
     provider: str = "claude-cli"
     serial: str | None = None
+    # device unlocking. The passcode is a secret: it comes from the environment
+    # (AGENTIC_ANDROID_PASSCODE, typically via .env) and is never read from the
+    # config file, so it can't end up committed.
+    passcode: str = ""
+    unlock_method: str = "pin"         # pin (digits) | password (alphanumeric)
+    auto_unlock: bool = True           # wake + unlock the phone when it's needed
     effort: int = DEFAULT_EFFORT
     max_long_edge: int = 1568
     debug: bool = False
@@ -146,6 +152,8 @@ class Config:
     claude_model: str = "claude-opus-4-8"      # default chat model (most capable)
     claude_budget_usd: float | None = None
     claude_max_output_tokens: int = 32000      # max output tokens for the chat (high)
+    # codex-cli (chat mode — your logged-in Codex CLI, no app API key needed)
+    codex_model: str = ""                      # blank = Codex CLI default
     # anthropic API
     anthropic_api_key: str = ""
     anthropic_model: str = "claude-opus-4-8"
@@ -198,6 +206,10 @@ def load_config() -> Config:
     device = data.get("device", {})
     if device.get("serial"):
         cfg.serial = str(device["serial"])
+    if device.get("unlock_method") in ("pin", "password"):
+        cfg.unlock_method = device["unlock_method"]
+    if "auto_unlock" in device:
+        cfg.auto_unlock = bool(device["auto_unlock"])
 
     agent = data.get("agent", {})
     if "effort" in agent:
@@ -273,6 +285,10 @@ def load_config() -> Config:
     if cc.get("max_output_tokens") is not None:
         cfg.claude_max_output_tokens = int(cc["max_output_tokens"])
 
+    cx = data.get("codex_cli", {})
+    if cx.get("model"):
+        cfg.codex_model = str(cx["model"])
+
     an = data.get("anthropic", {})
     if an.get("api_key"):
         cfg.anthropic_api_key = str(an["api_key"])
@@ -317,6 +333,13 @@ def load_config() -> Config:
     return cfg
 
 
+def _env_bool(name: str) -> bool | None:
+    v = os.environ.get(name)
+    if v is None:
+        return None
+    return v.strip().lower() not in ("0", "", "false", "no", "off")
+
+
 def _apply_env_overrides(cfg: Config) -> None:
     """Environment variables (e.g. from .env) override the config file.
     CLI flags, applied later, override these."""
@@ -325,6 +348,15 @@ def _apply_env_overrides(cfg: Config) -> None:
         cfg.provider = env["AGENTIC_ANDROID_PROVIDER"]
     if env.get("ANDROID_SERIAL"):
         cfg.serial = env["ANDROID_SERIAL"]
+    # unlocking — ANDROID_PASSCODE is accepted as an alias for the short name
+    passcode = env.get("AGENTIC_ANDROID_PASSCODE") or env.get("ANDROID_PASSCODE")
+    if passcode:
+        cfg.passcode = passcode.strip()
+    if env.get("AGENTIC_ANDROID_UNLOCK_METHOD") in ("pin", "password"):
+        cfg.unlock_method = env["AGENTIC_ANDROID_UNLOCK_METHOD"]
+    auto_unlock = _env_bool("AGENTIC_ANDROID_AUTO_UNLOCK")
+    if auto_unlock is not None:
+        cfg.auto_unlock = auto_unlock
     if env.get("AGENTIC_ANDROID_NO_PREFLIGHT"):
         cfg.preflight = False
     if env.get("OPENAI_API_KEY"):
@@ -345,3 +377,5 @@ def _apply_env_overrides(cfg: Config) -> None:
         cfg.anthropic_api_key = env["ANTHROPIC_API_KEY"]
     if env.get("ANTHROPIC_MODEL"):
         cfg.anthropic_model = env["ANTHROPIC_MODEL"]
+    if env.get("CODEX_MODEL"):
+        cfg.codex_model = env["CODEX_MODEL"]

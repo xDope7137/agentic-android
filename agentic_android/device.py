@@ -45,6 +45,12 @@ DEFAULT_DESTRUCTIVE = (
     "unfollow", "deactivate", "log out", "sign out",
 )
 
+# How many times the configured passcode may be typed in one process. Android
+# escalates on repeated wrong entries (long lockouts, and a wipe on devices with
+# "auto factory reset" enabled), so a wrong passcode must fail loudly and stop
+# rather than retry forever.
+MAX_PASSCODE_ATTEMPTS = 3
+
 
 def _png_size(data: bytes) -> tuple[int, int]:
     """Read width/height from a PNG's IHDR chunk without decoding the image."""
@@ -93,7 +99,8 @@ class Device:
     def __init__(self, adb: ADB | None = None, max_long_edge: int = 1568,
                  settle: float = 0.8, blank_png_bytes: int = 20000,
                  auto_ui_fallback: bool = True, wait_idle: bool = True,
-                 settle_timeout: float = 4.0, destructive_keywords=DEFAULT_DESTRUCTIVE):
+                 settle_timeout: float = 4.0, destructive_keywords=DEFAULT_DESTRUCTIVE,
+                 passcode: str = "", unlock_method: str = "pin", auto_unlock: bool = True):
         self.adb = adb or ADB()
         self.max_long_edge = max_long_edge
         self.settle = settle
@@ -102,10 +109,98 @@ class Device:
         self.wait_idle = wait_idle
         self.settle_timeout = settle_timeout
         self.destructive_keywords = tuple(destructive_keywords)
+        # unlocking — the passcode comes from the environment (.env), never from
+        # the model, and is never printed, logged or put in a tool result.
+        self.passcode = (passcode or "").strip()
+        self.unlock_method = unlock_method if unlock_method in ("pin", "password") else "pin"
+        self.auto_unlock = auto_unlock
+        self._passcode_attempts = 0
+        self._unlock_checked = False
         # scale = shown_image_pixels / real_device_pixels  (<= 1.0)
         self.scale = 1.0
         # elements from the most recent ui_elements(): [{index,label,id,cx,cy,...}]
         self._last_elements: list[dict] = []
+
+    # -- lock screen --------------------------------------------------------
+
+    def lock_state(self) -> dict:
+        """{'on': bool|None, 'locked': bool|None} — is the screen awake, and is
+        the keyguard in the way? None means "couldn't tell on this device"."""
+        return self.adb.screen_state()
+
+    def unlock(self, state: dict | None = None) -> dict:
+        """Wake the device and get past the lock screen.
+
+        Returns {"ok", "on", "locked", "note"} — `note` is a human/model-readable
+        explanation and never contains the passcode. The sequence is: wake, swipe
+        the keyguard curtain away (enough on a swipe-only lock), then type the
+        configured passcode. Unknown lock state is treated as "do nothing": typing
+        a passcode into a screen that isn't the keyguard would leak it into an app.
+        """
+        st = state or self.lock_state()
+        if not st["on"]:  # asleep, or a device that won't tell us — WAKEUP is a no-op if awake
+            self.adb.wake()
+            time.sleep(0.6)
+            st = self.lock_state()
+
+        def result(ok: bool, note: str) -> dict:
+            return {"ok": ok, "on": st.get("on"), "locked": st.get("locked"), "note": note}
+
+        if st["locked"] is False:
+            return result(True, "Device is awake and unlocked.")
+        if st["locked"] is None:
+            return result(False, "Couldn't read the lock state of this device — not "
+                                 "attempting an unlock. Wake/unlock the phone by hand.")
+
+        self.adb.dismiss_keyguard()  # a non-secure keyguard is gone after this
+        time.sleep(0.5)
+        st = self.lock_state()
+        if st["locked"] is False:
+            return result(True, "Unlocked (swipe-only lock screen).")
+
+        if not self.passcode:
+            return result(False, "Device is locked and no passcode is configured. Set "
+                                 "AGENTIC_ANDROID_PASSCODE in .env to let the agent unlock it.")
+        while self._passcode_attempts < MAX_PASSCODE_ATTEMPTS:
+            self._passcode_attempts += 1
+            try:
+                self.adb.enter_passcode(self.passcode, self.unlock_method)
+            except ADBError as exc:
+                return result(False, f"Couldn't enter the passcode: {exc}")
+            self.wait_until_idle(timeout=3.0)
+            st = self.lock_state()
+            if st["locked"] is False:
+                self._passcode_attempts = 0  # it worked; forget earlier misses
+                return result(True, "Unlocked with the configured passcode.")
+            if self._passcode_attempts >= MAX_PASSCODE_ATTEMPTS:
+                break
+            self.adb.dismiss_keyguard()  # bring the entry pad back up and retry
+            time.sleep(0.5)
+        return result(False, "Still locked after entering the configured passcode "
+                             f"({self._passcode_attempts} attempt(s)). Not trying again — "
+                             "repeated wrong entries lock the device out. Check "
+                             "AGENTIC_ANDROID_PASSCODE and the unlock method (pin/password).")
+
+    def ensure_unlocked(self) -> dict | None:
+        """Unlock only if auto-unlock is on and the device actually needs it.
+        Returns the unlock result, or None when nothing was attempted."""
+        if not self.auto_unlock:
+            return None
+        self._unlock_checked = True
+        st = self.lock_state()
+        if st["on"] and st["locked"] is False:
+            return None
+        return self.unlock(st)
+
+    def _auto_unlock_once(self) -> None:
+        """First look at the screen in a session: wake and unlock the phone so the
+        agent doesn't start its run staring at a lock screen. Best-effort."""
+        if self._unlock_checked or not self.auto_unlock:
+            return
+        try:
+            self.ensure_unlocked()
+        except ADBError:
+            self._unlock_checked = True  # device trouble — let the normal path report it
 
     # -- screen -------------------------------------------------------------
 
@@ -117,7 +212,15 @@ class Device:
         Updates `self.scale` for coordinate mapping.
         """
         png = self.adb.screencap()
-        ow, oh = _png_size(png)
+        try:
+            ow, oh = _png_size(png)
+        except ValueError as exc:
+            # A screen that's off or still waking hands back a truncated buffer
+            # instead of a PNG. Report it as an ADBError like any other device
+            # failure, so callers (and `observe`, which retries after unlocking)
+            # handle it on the normal path instead of blowing up mid-turn.
+            raise ADBError(f"screencap returned {len(png)} bytes that aren't a PNG — "
+                           "the screen is probably off; wake/unlock the device") from exc
         blank = _is_blank_png(png, self.blank_png_bytes)  # on the ORIGINAL bytes
         long_edge = max(ow, oh)
 
@@ -142,6 +245,14 @@ class Device:
             "blank": blank,
         }
 
+    def _try_screenshot(self) -> dict | None:
+        """`screenshot()` but None instead of an error, for paths that have a
+        fallback (unlock and retry, or read the UI tree)."""
+        try:
+            return self.screenshot()
+        except ADBError:
+            return None
+
     def observe(self, vision: bool = True) -> dict:
         """The current screen as the model should perceive it, with a dead-screen
         safety net. Returns {"text", "image"|None, "blank"}.
@@ -151,17 +262,30 @@ class Device:
         is on, the returned text becomes the UI element list (a note + the parsed
         elements) so the model isn't stranded on a black image. `ui_elements()`
         also repopulates `_last_elements`, so `tap_element` keeps working.
+
+        A sleeping/locked phone is handled here too: the first observation of a
+        session wakes and unlocks it, and later on a blank capture (what a screen
+        that went to sleep mid-run looks like) triggers one unlock + retry.
         """
+        self._auto_unlock_once()
         if not vision:
             return {"text": self.ui_elements(), "image": None, "blank": False}
-        shot = self.screenshot()
+        shot = self._try_screenshot()
+        if (shot is None or shot["blank"]) and self.auto_unlock:
+            res = self.ensure_unlocked()
+            if res and res["ok"]:
+                shot = self._try_screenshot() or shot
+        if shot is None:
+            raise ADBError("couldn't capture the screen — the device is asleep or locked "
+                           "and it couldn't be unlocked (see unlock_device).")
         out = {"text": f"Screen {shot['width']}x{shot['height']} px.",
                "image": shot["data"], "blank": shot["blank"]}
         if shot["blank"] and self.auto_ui_fallback:
             out["text"] = (
-                "Screenshot came back blank/black — this surface can't be captured "
-                "as an image (a protected or not-yet-rendered view). Read the screen "
-                "from the UI element list below instead and act with tap_element:\n"
+                "Screenshot came back blank/black — the screen is off/locked, or this "
+                "surface can't be captured as an image (a protected or not-yet-rendered "
+                "view). If the phone looks locked, call unlock_device. Otherwise read the "
+                "screen from the UI element list below and act with tap_element:\n"
                 + self.ui_elements()
             )
         return out

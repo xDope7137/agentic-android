@@ -31,6 +31,22 @@ _TRANSIENT = (
 # Characters that `input text` / the shell would otherwise interpret.
 _TEXT_ESCAPE = "()<>|;&*\\~\"'`$ "
 
+# Digit -> keycode (KEYCODE_0 is 7). The lock screen's PIN pad is a custom view
+# that ignores `input text` on many ROMs, but it always accepts hardware key
+# events, so a PIN is typed as a sequence of these.
+_DIGIT_KEYCODES = {str(d): str(7 + d) for d in range(10)}
+
+# One round-trip that collects every wake/keyguard signal we know how to read.
+# The greps run on the device, so only the handful of matching lines come back.
+# Which of them exist varies by Android version and OEM, hence the overlap.
+_STATE_PROBE = (
+    "dumpsys window 2>/dev/null | grep -iE "
+    "'isKeyguardShowing|mDreamingLockscreen|mShowingLockscreen|mInputRestricted|"
+    "mAwake=|mScreenOnFully='; "
+    "dumpsys power 2>/dev/null | grep -E 'mWakefulness='; "
+    "dumpsys trust 2>/dev/null | grep -iE 'deviceLocked'"
+)
+
 # A valid 'package/activity' component, used to gate `am start -n` (the am path
 # bypasses the input-text escaping below, so validate before shelling).
 _COMPONENT_RE = re.compile(r"^[\w.]+/[\w.$]+$")
@@ -128,6 +144,34 @@ def _parse_notifications(out: str) -> list[dict]:
     return records
 
 
+def _flag(text: str, key: str) -> bool | None:
+    """Read a `key=true|false|1|0` flag out of dumpsys text; None if absent."""
+    m = re.search(rf"\b{key}=(true|false|1|0)\b", text, re.I)
+    return m.group(1).lower() in ("true", "1") if m else None
+
+
+def _parse_screen_state(out: str) -> dict:
+    """Turn the _STATE_PROBE output into {'on': bool|None, 'locked': bool|None}.
+
+    Sources are tried most-authoritative first. Anything we can't read stays
+    None so callers can refuse to act blind instead of guessing (typing a
+    passcode into the wrong screen would be worse than doing nothing)."""
+    m = re.search(r"mWakefulness=(\w+)", out)
+    on = (m.group(1).lower() == "awake") if m else None
+    if on is None:
+        on = _flag(out, "mAwake")
+    if on is None:
+        on = _flag(out, "mScreenOnFully")
+
+    m = re.search(r"deviceLocked=(\d)", out)          # dumpsys trust — the clearest signal
+    locked = (m.group(1) == "1") if m else None
+    for key in ("isKeyguardShowing", "mDreamingLockscreen", "mShowingLockscreen",
+                "mInputRestricted"):
+        if locked is None:
+            locked = _flag(out, key)
+    return {"on": on, "locked": locked}
+
+
 class ADB:
     def __init__(self, serial: str | None = None, adb_path: str | None = None,
                  retries: int = 2, backoff: float = 0.5, timeout: int = 60):
@@ -136,6 +180,7 @@ class ADB:
         self.retries = retries
         self.backoff = backoff
         self.timeout = timeout
+        self._screen_size: tuple[int, int] | None = None
 
     def ensure_connected(self) -> None:
         """For a network serial (host:port), make sure adb has connected to it."""
@@ -250,6 +295,62 @@ class ADB:
         else:
             arg = f"KEYCODE_{kc}"
         self.shell(f"input keyevent {arg}")
+
+    # -- lock screen --------------------------------------------------------
+
+    def screen_size(self) -> tuple[int, int]:
+        """Physical screen size in pixels, cached for the process. An override
+        size (set by `wm size`) wins, since that's what input coordinates use."""
+        if self._screen_size is None:
+            out = ""
+            try:
+                out = self.shell("wm size")
+            except ADBError:
+                pass
+            m = (re.search(r"Override size:\s*(\d+)x(\d+)", out)
+                 or re.search(r"Physical size:\s*(\d+)x(\d+)", out))
+            self._screen_size = (int(m.group(1)), int(m.group(2))) if m else (1080, 1920)
+        return self._screen_size
+
+    def screen_state(self) -> dict:
+        """Best-effort {'on': bool|None, 'locked': bool|None} of the keyguard.
+
+        `locked` means "the keyguard is in the way" — for a secure lock that
+        needs the passcode, for a swipe-only lock just a swipe."""
+        try:
+            out = self.shell(_STATE_PROBE, timeout=20)
+        except ADBError:
+            return {"on": None, "locked": None}
+        return _parse_screen_state(out)
+
+    def wake(self) -> None:
+        """Turn the screen on. WAKEUP is idempotent, unlike POWER which toggles
+        (and would put an already-awake device back to sleep)."""
+        self.key("WAKEUP")
+
+    def dismiss_keyguard(self) -> None:
+        """Swipe the lock-screen curtain away to reveal the PIN/password entry.
+        On a non-secure (swipe-only) keyguard this unlocks the device outright."""
+        w, h = self.screen_size()
+        self.swipe(w // 2, int(h * 0.80), w // 2, int(h * 0.15), 250)
+
+    def enter_passcode(self, code: str, method: str = "pin") -> None:
+        """Type the unlock code into the keyguard and submit it.
+
+        Never log `code` or the command built from it. A PIN goes in as digit
+        key events (the PIN pad ignores `input text` on many ROMs); a password
+        goes through the normal escaped `input text` path."""
+        code = (code or "").strip()
+        if not code:
+            raise ADBError("no passcode configured")
+        if method == "pin":
+            if not code.isdigit():
+                raise ADBError("unlock method 'pin' needs an all-digit passcode — "
+                               "set unlock_method = \"password\" for an alphanumeric one")
+            self.shell("input keyevent " + " ".join(_DIGIT_KEYCODES[c] for c in code))
+        else:
+            self.input_text(code)
+        self.key("ENTER")  # PIN pads with auto-confirm have already submitted; harmless
 
     # -- apps ---------------------------------------------------------------
 

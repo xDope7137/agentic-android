@@ -8,6 +8,10 @@ Config comes from the environment (set by chat.py):
   ANDROID_SERIAL            adb serial, e.g. 192.168.1.79:5555
   AGENTIC_ANDROID_ADB          path to the adb binary
   AGENTIC_ANDROID_MAX_LONG_EDGE  downscale long edge (default 1568, keeps coords 1:1 for Claude)
+
+The lock-screen passcode is the one setting that is NOT passed down from the
+parent: this server loads the project's .env itself, so the secret never travels
+through an MCP config file or a command line where other processes could read it.
 """
 
 from __future__ import annotations
@@ -18,7 +22,15 @@ import os
 from mcp.server.fastmcp import FastMCP, Image
 
 from .adb import ADB, ADBError
+from .config import PROJECT_ROOT
 from .device import DEFAULT_DESTRUCTIVE, Device, is_destructive
+
+try:  # same optional dependency the CLI uses; existing env vars still win
+    from dotenv import load_dotenv
+
+    load_dotenv(os.path.join(PROJECT_ROOT, ".env"))
+except Exception:  # pragma: no cover - optional dependency
+    pass
 
 mcp = FastMCP("agentic_android")
 
@@ -59,6 +71,10 @@ def _dev() -> Device:
             wait_idle=_envb("AGENTIC_ANDROID_WAIT_IDLE", True),
             settle_timeout=float(os.environ.get("AGENTIC_ANDROID_SETTLE_TIMEOUT", "4.0")),
             destructive_keywords=[k for k in kw.split(",") if k] if kw else DEFAULT_DESTRUCTIVE,
+            passcode=(os.environ.get("AGENTIC_ANDROID_PASSCODE")
+                      or os.environ.get("ANDROID_PASSCODE") or ""),
+            unlock_method=os.environ.get("AGENTIC_ANDROID_UNLOCK_METHOD", "pin"),
+            auto_unlock=_envb("AGENTIC_ANDROID_AUTO_UNLOCK", True),
         )
     return _device
 
@@ -183,6 +199,23 @@ def launch_app(package: str):
         _dev().launch_app(package)
     except ADBError as e:
         return f"launch_app failed: {e}"
+    return _shot()
+
+
+@mcp.tool()
+def unlock_device():
+    """Wake the phone and get past its lock screen, using the passcode the owner
+    configured on this machine (you never see, supply or ask for it). Call this
+    when the screen is off/black or you're looking at the lock screen. Safe to
+    call when the device is already unlocked. Returns the resulting screen, or a
+    message explaining why it couldn't unlock."""
+    dev = _dev()
+    try:
+        res = dev.unlock()
+    except ADBError as e:
+        return f"unlock_device failed: {e}"
+    if not res["ok"]:
+        return res["note"]  # still locked — a lock-screen image helps nobody
     return _shot()
 
 

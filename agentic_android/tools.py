@@ -137,6 +137,16 @@ TOOLS = [
         },
     },
     {
+        "name": "unlock_device",
+        "description": (
+            "Wake the phone and get past its lock screen, using the passcode the "
+            "owner configured on this machine (you never see or supply it). Use "
+            "this when the screen is off/black or you're looking at the lock "
+            "screen. Safe to call when it's already unlocked."
+        ),
+        "input_schema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
         "name": "ask_user",
         "description": (
             "Ask the operator a question when you're stuck or need a decision you "
@@ -176,4 +186,5 @@ TOOLS = [
 ]
 
 # Tools whose result should include a fresh screenshot of the resulting screen.
-SCREEN_CHANGING = {"tap", "tap_element", "swipe", "type_text", "press_key", "launch_app", "screenshot"}
+SCREEN_CHANGING = {"tap", "tap_element", "swipe", "type_text", "press_key", "launch_app",
+                   "screenshot", "unlock_device"}

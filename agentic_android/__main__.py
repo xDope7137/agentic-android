@@ -12,6 +12,13 @@ import argparse
 import os
 import sys
 
+# Windows cmd/PowerShell default to cp1252 which can't encode the Unicode
+# symbols used throughout (→, ·, ✓, ✗, …). Force UTF-8 on all platforms.
+if sys.stdout.encoding and sys.stdout.encoding.lower() not in ("utf-8", "utf8"):
+    sys.stdout = open(sys.stdout.fileno(), mode="w", encoding="utf-8", buffering=1, closefd=False)
+if sys.stderr.encoding and sys.stderr.encoding.lower() not in ("utf-8", "utf8"):
+    sys.stderr = open(sys.stderr.fileno(), mode="w", encoding="utf-8", buffering=1, closefd=False)
+
 try:  # optional: load a local .env if python-dotenv is installed
     import logging
 
@@ -25,6 +32,7 @@ except Exception:
 from .adb import ADB, ADBError
 from .agent import AgenticAndroid, build_system_prompt
 from .chat import run_chat
+from .codex_chat import run_codex_chat
 from .config import PROJECT_ROOT, PROVIDERS, clamp_effort, config_path, load_config
 from .debuglog import SessionRecorder, new_session_path
 from .device import DEFAULT_DESTRUCTIVE, Device
@@ -49,9 +57,9 @@ def main(argv: list[str] | None = None) -> int:
 
     parser = argparse.ArgumentParser(
         prog="agentic-android",
-        description="Claude or OpenAI drives an Android device over ADB. Configure agentic-android.toml.",
+        description="Claude, Codex, OpenAI or a local model drives an Android device over ADB. Configure agentic-android.toml.",
     )
-    parser.add_argument("task", nargs="?", help="One-shot task (anthropic/openai). Omit for interactive.")
+    parser.add_argument("task", nargs="?", help="One-shot task for API providers, or initial task for codex-cli. Omit for interactive.")
     parser.add_argument("--provider", choices=PROVIDERS, help=f"Override config provider {PROVIDERS}.")
     parser.add_argument("--chat", action="store_true", help="Shortcut for --provider claude-cli.")
     parser.add_argument("-s", "--serial", help="ADB serial / IP:port (overrides config / $ANDROID_SERIAL).")
@@ -69,6 +77,14 @@ def main(argv: list[str] | None = None) -> int:
                         help="Save all API requests/responses for the session to a JSONL file under debug/.")
     parser.add_argument("--debug-dir", help="Directory for debug session files (default: debug/).")
     parser.add_argument("--list-devices", action="store_true", help="List attached devices and exit.")
+    # unlocking (passcode comes from $AGENTIC_ANDROID_PASSCODE / .env — never a flag,
+    # so it can't leak into your shell history or a process listing)
+    parser.add_argument("--unlock", action="store_true",
+                        help="Wake and unlock the device with the configured passcode, then exit.")
+    parser.add_argument("--no-auto-unlock", dest="auto_unlock", action="store_const", const=False,
+                        default=None, help="Don't wake/unlock the device automatically.")
+    parser.add_argument("--unlock-method", choices=["pin", "password"],
+                        help="How the passcode is entered (default pin).")
     parser.add_argument("-q", "--quiet", action="store_true", help="(agent) Suppress step logging.")
     # reliability ("Reliable Runs")
     parser.add_argument("--wait-idle", dest="wait_idle", action="store_const", const=True, default=None,
@@ -159,6 +175,8 @@ def main(argv: list[str] | None = None) -> int:
     screen_max_cells = args.screen_max_cells or cfg.screen_max_cells
     triggers_enabled = _pick(args.triggers_enabled, cfg.triggers_enabled)
     triggers_poll_interval_s = _pick(args.poll_interval, cfg.triggers_poll_interval_s)
+    auto_unlock = _pick(args.auto_unlock, cfg.auto_unlock)
+    unlock_method = args.unlock_method or cfg.unlock_method
 
     # skill listing / import need no device
     if args.skills:
@@ -229,6 +247,13 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: {err}", file=sys.stderr)
         return 2
 
+    # --unlock: wake + unlock and exit (no provider needed, so no preflight either)
+    if args.unlock:
+        res = Device(adb=adb, passcode=cfg.passcode, unlock_method=unlock_method,
+                     wait_idle=wait_idle, settle_timeout=settle_timeout).unlock()
+        print(res["note"], file=sys.stderr if not res["ok"] else sys.stdout)
+        return 0 if res["ok"] else 1
+
     where = config_path()
     print(f"provider={provider} · device={serial} · effort={effort}/5"
           + (f" · config={where}" if where else " · (no config file; using defaults)"))
@@ -244,10 +269,10 @@ def main(argv: list[str] | None = None) -> int:
             print(msg, file=sys.stderr)
             return 2
 
-    # ---- claude-cli: spawn the claude agent (chat) ----
-    if provider == "claude-cli":
+    # ---- CLI providers: spawn an external agent with our MCP server attached ----
+    if provider in ("claude-cli", "codex-cli"):
         if args.record:
-            print("error: --record needs an API provider (the claude-cli chat loop isn't "
+            print(f"error: --record needs an API provider (the {provider} chat loop isn't "
                   "recordable). Try --provider openai|anthropic|ollama|lmstudio.", file=sys.stderr)
             return 2
         if args.run_skill:  # deterministic replay only (no API key → no healing)
@@ -259,10 +284,25 @@ def main(argv: list[str] | None = None) -> int:
             device = Device(adb=adb, max_long_edge=cfg.max_long_edge, settle=cfg.settle,
                             blank_png_bytes=blank_png_bytes, auto_ui_fallback=auto_ui_fallback,
                             wait_idle=wait_idle, settle_timeout=settle_timeout,
-                            destructive_keywords=destructive_keywords)
+                            destructive_keywords=destructive_keywords,
+                            passcode=cfg.passcode, unlock_method=unlock_method,
+                            auto_unlock=auto_unlock)
             print(SkillRunner(device, sk, brain_factory=None, heal=False,
                               use_shortcut=cfg.skill_shortcut).run())
             return 0
+        if provider == "codex-cli":
+            return run_codex_chat(
+                serial=serial, adb_path=adb.adb_path,
+                model=args.model or cfg.codex_model,
+                max_long_edge=cfg.max_long_edge, effort=effort, debug_path=debug_path,
+                task=args.task,
+                blank_png_bytes=blank_png_bytes, auto_ui_fallback=auto_ui_fallback,
+                wait_idle=wait_idle, settle_timeout=settle_timeout, adb_retries=adb_retries,
+                confirm_destructive=confirm_destructive, destructive_keywords=destructive_keywords,
+                ui_mode=ui_mode, inline_screen=inline_screen, screen_max_cells=screen_max_cells,
+                guardrails=gset if not gset.is_empty() else None,
+                auto_unlock=auto_unlock, unlock_method=unlock_method,
+            )
         return run_chat(
             serial=serial, adb_path=adb.adb_path,
             model=args.model or cfg.claude_model,
@@ -277,6 +317,7 @@ def main(argv: list[str] | None = None) -> int:
             triggers_enabled=triggers_enabled,
             triggers_poll_interval_s=triggers_poll_interval_s,
             triggers_cooldown_s=cfg.triggers_cooldown_s,
+            auto_unlock=auto_unlock, unlock_method=unlock_method,
         )
 
     # ---- anthropic / openai: API brain ----
@@ -333,7 +374,9 @@ def main(argv: list[str] | None = None) -> int:
     device = Device(adb=adb, max_long_edge=cfg.max_long_edge, settle=cfg.settle,
                     blank_png_bytes=blank_png_bytes, auto_ui_fallback=auto_ui_fallback,
                     wait_idle=wait_idle, settle_timeout=settle_timeout,
-                    destructive_keywords=destructive_keywords)
+                    destructive_keywords=destructive_keywords,
+                    passcode=cfg.passcode, unlock_method=unlock_method,
+                    auto_unlock=auto_unlock)
     recorder = SessionRecorder(debug_path) if debug_path else None
     try:
         from .brains import make_brain

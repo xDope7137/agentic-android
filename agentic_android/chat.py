@@ -32,8 +32,8 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 APPEND_SYSTEM_PROMPT = """\
 You are Agentic Android, operating a real Android device via MCP tools from the \
 `agentic_android` server: screenshot, tap_element, tap, swipe, type_text, \
-press_key, launch_app, list_apps, dump_ui, create_trigger, list_triggers, \
-delete_trigger. If those tools are not already \
+press_key, launch_app, list_apps, dump_ui, unlock_device, create_trigger, \
+list_triggers, delete_trigger. If those tools are not already \
 loaded, use ToolSearch to find them (search "agentic_android"). You have no other \
 way to touch the device — do not use Bash/adb directly.
 
@@ -54,6 +54,10 @@ filter like 'clock') to find the real one; if nothing matches, it isn't installe
 - Play Store package is com.android.vending. To install an app: open Play Store, \
 tap Search, type the name, open the correct result, tap Install, wait for it to finish.
 - press_key BACK to dismiss dialogs; HOME for the launcher.
+- If the screen is off/black or you land on the lock screen, call unlock_device: \
+it wakes the phone and enters the owner's passcode, which is configured on this \
+machine. You never see it — never ask the user for their passcode, and never try \
+to type one yourself.
 
 Notification triggers (wake-on-notification): on the user's FIRST instruction, \
 judge whether it's a recurring, REACTIVE request — i.e. "when a notification \
@@ -109,8 +113,14 @@ def _mcp_config(serial: str, adb_path: str, max_long_edge: int, *,
                 wait_idle: bool = True, settle_timeout: float = 4.0,
                 adb_retries: int = 2, confirm_destructive: bool = False,
                 destructive_keywords: list | None = None,
-                forbid: list | None = None, stay_in_app: str | None = None) -> str:
+                forbid: list | None = None, stay_in_app: str | None = None,
+                auto_unlock: bool = True, unlock_method: str = "pin") -> str:
     env = {
+        # This server talks JSON-RPC over stdio. On Windows its stdout would
+        # default to cp1252, so any non-ASCII it returns (screen text, app names,
+        # emoji) corrupts the protocol and takes the agent down. Pin UTF-8.
+        "PYTHONUTF8": "1",
+        "PYTHONIOENCODING": "utf-8",
         "ANDROID_SERIAL": serial or "",
         "AGENTIC_ANDROID_ADB": adb_path,
         "AGENTIC_ANDROID_MAX_LONG_EDGE": str(max_long_edge),
@@ -121,6 +131,11 @@ def _mcp_config(serial: str, adb_path: str, max_long_edge: int, *,
         "AGENTIC_ANDROID_SETTLE_TIMEOUT": str(settle_timeout),
         "AGENTIC_ANDROID_ADB_RETRIES": str(adb_retries),
         "AGENTIC_ANDROID_CONFIRM_DESTRUCTIVE": "1" if confirm_destructive else "0",
+        # Unlocking: only the non-secret knobs travel through this file. The
+        # server reads the passcode itself from .env, so it never lands on disk
+        # here (this config is a temp file) or in a process listing.
+        "AGENTIC_ANDROID_AUTO_UNLOCK": "1" if auto_unlock else "0",
+        "AGENTIC_ANDROID_UNLOCK_METHOD": unlock_method,
     }
     if destructive_keywords:
         env["AGENTIC_ANDROID_DESTRUCTIVE_KEYWORDS"] = ",".join(destructive_keywords)
@@ -149,7 +164,7 @@ def _compact(d: dict) -> str:
 
 
 def _reader(proc: subprocess.Popen, renderer, turn_active=None,
-            debug_path: str | None = None) -> None:
+            debug_path: str | None = None, stopping=None) -> None:
     """Parse the agent's stream-json stdout and render it (styled + inline screens).
     `turn_active` (a threading.Event) is cleared on each turn result so the input
     loop knows when a turn is in flight (and must interrupt to steer it)."""
@@ -164,45 +179,57 @@ def _reader(proc: subprocess.Popen, renderer, turn_active=None,
             ev = json.loads(line)
         except json.JSONDecodeError:
             continue
-        t = ev.get("type")
-        if t == "system" and ev.get("subtype") == "init":
-            sid = str(ev.get("session_id", ""))[:8]
-            renderer.status(model=ev.get("model", "?"))
-            renderer.banner(f"\n[agent ready · session {sid} · model {ev.get('model', '?')}]")
-            renderer.banner("Type a task (e.g. 'Install WhatsApp on my phone'). "
-                            "You can keep typing to steer it mid-task. Ctrl-C or 'exit' to quit.\n")
-        elif t == "assistant":
-            for b in ev.get("message", {}).get("content", []):
-                if b.get("type") == "text" and b.get("text", "").strip():
-                    renderer.agent_text(b["text"].strip())
-                elif b.get("type") == "tool_use":
-                    name = b.get("name", "").split("__")[-1]
-                    renderer.tool_start(name, b.get("input", {}))
-        elif t == "user":
-            content = ev.get("message", {}).get("content", [])
-            for b in content if isinstance(content, list) else []:
-                if not isinstance(b, dict):
-                    continue
-                if b.get("type") == "text":  # replayed user message (your typed steer)
-                    txt = (b.get("text") or "").strip()
-                    if txt.startswith("[Request interrupted"):
-                        renderer.info("  (interrupted the previous step)")
-                    elif txt:
-                        renderer.user_msg(txt)
-                elif b.get("type") == "tool_result":  # render any resulting screenshot inline
-                    rc = b.get("content", [])
-                    for blk in rc if isinstance(rc, list) else []:
-                        if isinstance(blk, dict) and blk.get("type") == "image":
-                            src = blk.get("source", {})
-                            if src.get("type") == "base64" and src.get("data"):
-                                renderer.screen(src["data"],
-                                                media_type=src.get("media_type", "image/png"))
-        elif t == "result":
-            if turn_active is not None:
-                turn_active.clear()
-            renderer.result(ev.get("subtype", "ok"), ev.get("total_cost_usd"))
-    # stdout closed → agent exited
-    renderer.banner("\n[agent process ended]")
+        # Never let a rendering failure escape: this thread is the only drain on
+        # the agent's stdout, so if it dies the pipe backs up and the agent dies
+        # with it. Drop the frame, say so, and keep reading.
+        try:
+            t = ev.get("type")
+            if t == "system" and ev.get("subtype") == "init":
+                sid = str(ev.get("session_id", ""))[:8]
+                renderer.status(model=ev.get("model", "?"))
+                renderer.banner(f"\n[agent ready · session {sid} · model {ev.get('model', '?')}]")
+                renderer.banner("Type a task (e.g. 'Install WhatsApp on my phone'). "
+                                "You can keep typing to steer it mid-task. Ctrl-C or 'exit' to quit.\n")
+            elif t == "assistant":
+                for b in ev.get("message", {}).get("content", []):
+                    if b.get("type") == "text" and b.get("text", "").strip():
+                        renderer.agent_text(b["text"].strip())
+                    elif b.get("type") == "tool_use":
+                        name = b.get("name", "").split("__")[-1]
+                        renderer.tool_start(name, b.get("input", {}))
+            elif t == "user":
+                content = ev.get("message", {}).get("content", [])
+                for b in content if isinstance(content, list) else []:
+                    if not isinstance(b, dict):
+                        continue
+                    if b.get("type") == "text":  # replayed user message (your typed steer)
+                        txt = (b.get("text") or "").strip()
+                        if txt.startswith("[Request interrupted"):
+                            renderer.info("  (interrupted the previous step)")
+                        elif txt:
+                            renderer.user_msg(txt)
+                    elif b.get("type") == "tool_result":  # render any resulting screenshot inline
+                        rc = b.get("content", [])
+                        for blk in rc if isinstance(rc, list) else []:
+                            if isinstance(blk, dict) and blk.get("type") == "image":
+                                src = blk.get("source", {})
+                                if src.get("type") == "base64" and src.get("data"):
+                                    renderer.screen(src["data"],
+                                                    media_type=src.get("media_type", "image/png"))
+            elif t == "result":
+                if turn_active is not None:
+                    turn_active.clear()
+                renderer.result(ev.get("subtype", "ok"), ev.get("total_cost_usd"))
+        except Exception as e:
+            print(f"[render skipped: {type(e).__name__}: {e}]", file=sys.stderr, flush=True)
+    # stdout closed → agent exited. A nonzero code is only worth reporting when we
+    # weren't the ones shutting it down (we force-kill on exit, which returns 1).
+    rc = proc.wait()
+    if rc and not (stopping is not None and stopping.is_set()):
+        renderer.banner(f"\n[agent process ended · claude exited with code {rc}] "
+                        "look for [claude] lines above for the reason")
+    else:
+        renderer.banner("\n[agent process ended]")
 
 
 def _stderr(proc: subprocess.Popen) -> None:
@@ -220,11 +247,16 @@ def run_chat(serial: str, adb_path: str, model: str = "claude-opus-4-8",
              ui_mode: str = "auto", inline_screen: str = "auto", screen_max_cells: int = 40,
              guardrails=None, max_output_tokens: int = 32000,
              triggers_enabled: bool = True, triggers_poll_interval_s: float = 8.0,
-             triggers_cooldown_s: float = 15.0) -> int:
+             triggers_cooldown_s: float = 15.0,
+             auto_unlock: bool = True, unlock_method: str = "pin") -> int:
     from .ui import make_renderer
 
-    try:  # flush each line as it's printed (so piped/redirected output stays live)
-        sys.stdout.reconfigure(line_buffering=True)
+    try:  # flush each line as it's printed (so piped/redirected output stays live),
+        # and never die on a character the console can't encode. On Windows stdout
+        # defaults to cp1252, which has no emoji, so an agent reply containing one
+        # would otherwise kill the reader thread and take the agent down with it.
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
     except Exception:
         pass
     claude = shutil.which("claude")
@@ -256,7 +288,8 @@ def run_chat(serial: str, adb_path: str, model: str = "claude-opus-4-8",
                           adb_retries=adb_retries, confirm_destructive=confirm_destructive,
                           destructive_keywords=destructive_keywords,
                           forbid=(guardrails.forbid if guardrails else None),
-                          stay_in_app=(guardrails.stay_in_app if guardrails else None))
+                          stay_in_app=(guardrails.stay_in_app if guardrails else None),
+                          auto_unlock=auto_unlock, unlock_method=unlock_method)
     args = [
         claude, "-p",
         "--input-format", "stream-json",
@@ -282,6 +315,10 @@ def run_chat(serial: str, adb_path: str, model: str = "claude-opus-4-8",
         **os.environ,
         "CLAUDE_CODE_MAX_OUTPUT_TOKENS": str(max_output_tokens),
         "MAX_MCP_OUTPUT_TOKENS": str(max(max_output_tokens, 100000)),
+        # claude needs to know how it was launched. Without this it dies while
+        # handling an MCP tool result. It gets inherited when you happen to start
+        # from inside another claude, so this only bites plain terminal launches.
+        "CLAUDE_CODE_ENTRYPOINT": os.environ.get("CLAUDE_CODE_ENTRYPOINT") or "sdk-py",
     }
     proc = subprocess.Popen(
         args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -293,7 +330,8 @@ def run_chat(serial: str, adb_path: str, model: str = "claude-opus-4-8",
     if debug_path:
         renderer.info(f"[debug] saving session to {debug_path}")
     turn_active = threading.Event()  # set while a turn is running; cleared on result
-    threading.Thread(target=_reader, args=(proc, renderer, turn_active, debug_path),
+    stopping = threading.Event()     # set once we're deliberately tearing the agent down
+    threading.Thread(target=_reader, args=(proc, renderer, turn_active, debug_path, stopping),
                      daemon=True).start()
     threading.Thread(target=_stderr, args=(proc,), daemon=True).start()
 
@@ -370,9 +408,16 @@ def run_chat(serial: str, adb_path: str, model: str = "claude-opus-4-8",
     finally:
         if watcher:
             watcher.stop()
+        stopping.set()
         try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-        except (ProcessLookupError, PermissionError):
+            if os.name == "nt":
+                # Windows has no setsid process groups; kill the child's whole
+                # tree (claude + its spawned MCP/node children) the same way.
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                               capture_output=True)
+            else:
+                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+        except (ProcessLookupError, PermissionError, OSError):
             pass
         try:
             os.unlink(mcp_cfg)

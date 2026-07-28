@@ -192,9 +192,17 @@ class OpenAIBrain(Brain):
             tool_choice="auto",
         )
         if self.max_tokens is not None:  # None = uncapped (local models)
-            payload["max_tokens"] = self.max_tokens
+            payload["max_completion_tokens"] = self.max_tokens
         seq = self.recorder.request("openai", payload) if self.recorder else None
-        resp = self.client.chat.completions.create(**payload)
+        try:
+            resp = self.client.chat.completions.create(**payload)
+        except Exception as e:
+            # Some local/older endpoints don't support max_completion_tokens; fall back to max_tokens.
+            if "max_completion_tokens" in str(e) and "max_completion_tokens" in payload:
+                payload["max_tokens"] = payload.pop("max_completion_tokens")
+                resp = self.client.chat.completions.create(**payload)
+            else:
+                raise
         if self.recorder:
             self.recorder.response(seq, resp.model_dump())
         u = resp.usage

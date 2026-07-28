@@ -5,8 +5,9 @@ screen, picks an action (tap, swipe, type, launch an app), runs it through `adb`
 checks the result, and repeats until the task is done. No root, and nothing to
 install on the device.
 
-It works with Claude (via the `claude` CLI or the Anthropic API), OpenAI or any
-OpenAI-compatible endpoint, and local models through Ollama or LM Studio.
+It works with Claude (via the `claude` CLI or the Anthropic API), Codex CLI,
+OpenAI or any OpenAI-compatible endpoint, and local models through Ollama or
+LM Studio.
 
 <p align="center">
   <img src="assets/demo-wallpaper.gif" alt="Agentic Android installing a wallpaper app from the Play Store and setting a new wallpaper, with the agent's console beside it" width="700">
@@ -43,6 +44,7 @@ Set `provider` in `agentic-android.toml`.
 | `provider`   | Backend | Needs |
 |--------------|---------|-------|
 | `claude-cli` | Your logged-in **Claude Code** CLI, run as a live chat | the `claude` CLI, no API key |
+| `codex-cli`  | Your logged-in **Codex CLI**, run as a live chat with the Android MCP tools | the `codex` CLI, no app API key |
 | `anthropic`  | Anthropic API | `ANTHROPIC_API_KEY` |
 | `openai`     | OpenAI, or any OpenAI-compatible endpoint (OpenRouter, Azure, a local server) | `OPENAI_API_KEY` |
 | `ollama`     | A local model via Ollama | nothing, runs on-device |
@@ -63,6 +65,8 @@ are configured in `agentic-android.toml`.
 3. A brain. Pick one and set it in `agentic-android.toml`:
    - `claude-cli`: the `claude` CLI installed and logged in (run `claude` once).
      No API key. This is the default.
+   - `codex-cli`: the `codex` CLI installed and logged in (run `codex login`
+     once). No app API key.
    - `anthropic`: an Anthropic API key.
    - `openai`: an OpenAI key, or any OpenAI-compatible endpoint via a custom base
      URL.
@@ -121,7 +125,7 @@ Everything you'd tweak lives in `agentic-android.toml`, which is commented. The
 three settings that matter most:
 
 ```toml
-provider = "claude-cli"          # claude-cli | anthropic | openai | ollama | lmstudio
+provider = "claude-cli"          # claude-cli | codex-cli | anthropic | openai | ollama | lmstudio
 
 [device]
 serial = "192.168.1.79:5555"     # your phone/emulator (see --list-devices)
@@ -145,6 +149,55 @@ Run with no arguments and it uses the config:
 ```bash
 python -m agentic_android
 ```
+
+### Unlocking the phone
+
+Give the agent your lock-screen passcode and it stops being blocked by a sleeping
+phone: it wakes the device and unlocks it at the start of a run, again if the screen
+goes dark mid-run, and whenever it calls the `unlock_device` tool.
+
+The passcode is a secret, so it lives in `.env` only — never in
+`agentic-android.toml` (which you might commit) and never in a CLI flag (which
+lands in your shell history and the process list):
+
+```bash
+# .env
+AGENTIC_ANDROID_PASSCODE=1234
+AGENTIC_ANDROID_UNLOCK_METHOD=pin    # pin (digits) | password (alphanumeric)
+```
+
+```toml
+# agentic-android.toml
+[device]
+auto_unlock = true                   # false = only unlock when the agent explicitly asks
+unlock_method = "pin"
+```
+
+Unlock the device by hand and exit — handy for checking your setup:
+
+```bash
+python -m agentic_android --unlock
+```
+
+How it works: wake with `KEYCODE_WAKEUP`, swipe the lock-screen curtain away
+(enough on its own for a swipe-only lock), then type the passcode — a PIN as digit
+key events, since the PIN pad ignores `input text` on many ROMs. Lock state is read
+back from `dumpsys` (`deviceLocked`, `isKeyguardShowing`, `mWakefulness`) before and
+after, so the unlock is verified rather than assumed.
+
+Some deliberate limits:
+
+- The model never sees the passcode. It calls `unlock_device`, which takes no
+  arguments; the code is read from the environment inside the device layer and is
+  never logged, echoed, or put in a tool result. The prompts tell the agent not to
+  ask you for it either.
+- The passcode is only ever typed when the keyguard is confirmed to be up. If the
+  lock state can't be read, nothing is typed — better a stalled run than a PIN
+  typed into a chat box.
+- Three wrong attempts per process and it stops trying, since Android escalates on
+  repeated failures (long lockouts, and a wipe on devices set to auto-reset). The
+  error tells you to check the passcode.
+- Pattern locks aren't supported — only PIN and password.
 
 ## Reliability and diagnostics
 
@@ -213,16 +266,32 @@ to `claude --max-budget-usd`). The agent runs with its working directory set to
 this project, so its Claude Code session history stays separate from other
 projects.
 
+### Live chat through the `codex` CLI (no app API key)
+
+Set `provider = "codex-cli"` or pass `--provider codex-cli`. It launches your
+installed Codex CLI in JSON mode, attaches the same Android MCP server, and
+renders Codex's stream through Agentic Android's terminal UI. Codex uses your
+normal Codex CLI authentication and defaults unless you set `[codex_cli].model`
+or pass `--model`.
+
+```bash
+python -m agentic_android --provider codex-cli -s 192.168.1.79:5555
+python -m agentic_android --provider codex-cli "Open Settings and tell me the Android version"
+```
+
+Chat needs the `codex` CLI installed and logged in (`codex login`). The Codex path
+uses `codex exec --json`, so output stays in the same `agent>` / tool-call style
+as the rest of Agentic Android.
+
 ### How it works: the MCP device server
 
-The interesting part of the `claude-cli` path is that the agent is just Claude
-Code, with your phone handed to it as tools over
+The interesting part of the CLI paths is that the agent is just Claude Code or
+Codex CLI, with your phone handed to it as tools over
 [MCP](https://modelcontextprotocol.io) (the Model Context Protocol). You reuse
-Claude Code's whole agent loop — planning, tool use, recovery — pointed at a phone,
-running on your existing Claude subscription, so there's no `ANTHROPIC_API_KEY` and
-no per-token bill.
+the CLI's whole agent loop — planning, tool use, recovery — pointed at a phone,
+running on your existing CLI login, so there is no app-side API key.
 
-When you run `--chat`, `chat.py` does three things:
+When you run `--chat` / `--provider claude-cli`, `chat.py` does three things:
 
 1. Writes a temporary MCP config that points at `python -m agentic_android.mcp_server`,
    a small [FastMCP](https://modelcontextprotocol.io) server that talks over stdio.
@@ -240,25 +309,30 @@ When you run `--chat`, `chat.py` does three things:
    each tool call) as they arrive, and feeds whatever you type back in as a user
    message — so you can steer mid-task without stopping it.
 
+For `--provider codex-cli`, `codex_chat.py` starts `codex exec --json --cd
+<project>` and passes the same MCP server through temporary `-c
+mcp_servers.agentic_android.*` configuration overrides, leaving your normal Codex
+config file untouched.
+
 The server (`agentic_android/mcp_server.py`) exposes the device as MCP tools:
 `screenshot`, `tap`, `tap_element`, `swipe`, `type_text`, `press_key`,
-`launch_app`, `list_apps`, and `dump_ui`. Every screen-changing tool returns a
+`launch_app`, `list_apps`, `dump_ui`, and `unlock_device`. Every screen-changing tool returns a
 fresh screenshot in its result, so the agent sees the effect of each action (the
 computer-use loop). If a capture comes back blank/black, it returns the UI element
 list instead, so a protected surface can't blind it.
 
 Why this is nice:
 
-- No API key and no token bill — it rides your logged-in Claude Code.
-- You get the whole agent for free. Claude Code already knows how to plan, retry,
-  and chain tools, so the device code stays small: it only has to expose adb.
+- No app-side API key. The CLI providers use the account/auth you already set up
+  in their own CLIs.
+- You get the whole agent loop from the CLI. Planning, retrying, and tool chaining
+  stay in the provider; this project only has to expose adb cleanly.
 - MCP is portable. `agentic_android` is a standard MCP server, so any MCP client
-  (Claude Desktop, another agent) can attach it and drive the phone too — nothing
+  (Claude Desktop, Codex CLI, another agent) can attach it and drive the phone too — nothing
   is tied to this CLI.
 - It's genuinely multimodal: the tools hand back real screenshots, not just text.
-- It's isolated and autonomous. It runs in this project's directory (its own
-  Claude Code session history), under `bypassPermissions` so it doesn't prompt on
-  every tap, with `--strict-mcp-config` so only your device server is loaded.
+- It's isolated and autonomous. It runs in this project's directory with the
+  Android MCP server attached for that session.
 
 ### Persistence level (0–5) and cost
 
@@ -381,9 +455,9 @@ On a violation it stops (default), rewinds toward the last good screen and tries
 another path (`--on-violation rewind`), or asks you (`ask`). At the end it prints a
 verdict (which rules held, whether success was verified) and exits non-zero (code 3)
 if a guardrail failed — useful in scripts. Rules can also live in a file:
-`--guardrails task.toml`. On the `claude-cli` path the rules are enforced as a
-device-level block on forbidden taps plus instructions in the agent's prompt; the API
-providers enforce them in the loop.
+`--guardrails task.toml`. On the `claude-cli` and `codex-cli` paths the rules are
+enforced as a device-level block on forbidden taps plus instructions in the
+agent's prompt; the API providers enforce them in the loop.
 
 ### A nicer CLI (styled output + inline screenshots)
 
@@ -408,6 +482,8 @@ for the run to `debug/session-<timestamp>.jsonl`, one JSON object per line:
   marker so the file stays readable; the text element list is kept as-is.
 - For `claude-cli`: the agent's full raw stream-json (every tool call, result, and
   message).
+- For `codex-cli`: Codex's JSON event stream is saved, including agent messages,
+  MCP tool calls, and usage events.
 
 `debug/` is git-ignored. Use `--debug-dir <path>` to change where it's written.
 
@@ -415,10 +491,11 @@ for the run to `debug/session-<timestamp>.jsonl`, one JSON object per line:
 
 | File | Role |
 |------|------|
-| `agentic_android/adb.py` | Thin adb wrapper: screencap, input tap/swipe/text/key, uiautomator dump, app launch. |
-| `agentic_android/device.py` | Screenshot capture with optional downscaling; maps image coordinates back to real device pixels. |
-| `agentic_android/mcp_server.py` | MCP stdio server exposing the device tools (used by the `claude-cli` provider). |
+| `agentic_android/adb.py` | Thin adb wrapper: screencap, input tap/swipe/text/key, uiautomator dump, app launch, keyguard state + passcode entry. |
+| `agentic_android/device.py` | Screenshot capture with optional downscaling; maps image coordinates back to real device pixels; wake/unlock. |
+| `agentic_android/mcp_server.py` | MCP stdio server exposing the device tools (used by the CLI providers). |
 | `agentic_android/chat.py` | Spawns a `claude` CLI agent with the MCP server attached and relays the terminal chat. |
+| `agentic_android/codex_chat.py` | Spawns `codex exec --json`, attaches the MCP server through temporary config overrides, and relays events through the app renderer. |
 | `agentic_android/brains.py` | Provider backends (`AnthropicBrain`, `OpenAIBrain`, `OllamaBrain`) behind one interface. |
 | `agentic_android/agent.py` | Provider-agnostic agent loop; one-shot `run()` and interactive `chat()`. |
 | `agentic_android/tools.py` | Tool schemas (converted to OpenAI function format by `brains.py`). |
@@ -441,6 +518,11 @@ taps land correctly even when screenshots are downscaled.
 - This automates whatever device you point it at. Review a task before running a
   destructive one, and turn on `confirm_destructive` to be prompted before
   high-risk actions (uninstall, buy, delete, factory reset, sign out).
+- A passcode in `.env` is stored in plain text, like any other credential there.
+  Anything that can read that file can unlock your phone while it's connected —
+  leave `AGENTIC_ANDROID_PASSCODE` unset on a machine you don't trust, and the
+  agent will simply report that the phone is locked. Pattern locks are not
+  supported (PIN and password only).
 - One action set per step keeps the loop readable. Raise `--max-steps` for longer
   flows.
 

@@ -95,6 +95,23 @@ def check_device(adb: ADB, serial: str | None, *, connect_timeout: float = 10.0)
     return Check("device", PASS, f"{len(ready)} device(s): {', '.join(ready)}")
 
 
+def check_lock(adb: ADB, cfg) -> Check:
+    """Is the phone locked, and can the agent get past it on its own?"""
+    st = adb.screen_state()
+    if st["locked"] is None:
+        return Check("lock screen", WARN, "couldn't read the keyguard state",
+                     "This device doesn't report a lock state we recognise — unlock it by "
+                     "hand if the agent sees a blank screen.")
+    if not st["locked"]:
+        return Check("lock screen", PASS, "unlocked" + ("" if st["on"] else " (screen off)"))
+    if cfg.passcode and cfg.auto_unlock:
+        return Check("lock screen", PASS, f"locked — will auto-unlock ({cfg.unlock_method})")
+    hint = ("Put AGENTIC_ANDROID_PASSCODE=<your PIN> in .env (and keep [device] "
+            "auto_unlock = true) so the agent can wake and unlock the phone itself.")
+    why = "auto-unlock is off" if cfg.passcode else "no passcode configured"
+    return Check("lock screen", WARN, f"locked, {why}", hint)
+
+
 def check_screenshot(device: Device) -> Check:
     try:
         shot = device.screenshot()
@@ -103,8 +120,9 @@ def check_screenshot(device: Device) -> Check:
                      "The device is connected but screencap failed — wake/unlock it and retry.")
     if shot.get("blank"):
         return Check("screenshot", WARN, f"{shot['width']}x{shot['height']} but looks blank/black",
-                     "Wake/unlock the device. (Some app surfaces can't be captured; the "
-                     "agent automatically falls back to the UI tree for those.)")
+                     "Normal if the screen is off — see the lock screen check above; the agent "
+                     "wakes it when a passcode is configured. (Some app surfaces also can't be "
+                     "captured; it falls back to the UI tree for those.)")
     return Check("screenshot", PASS, f"{shot['width']}x{shot['height']} PNG, non-blank")
 
 
@@ -115,6 +133,8 @@ def check_provider(cfg, provider: str, *, model: str | None = None,
                    base_url: str | None = None) -> list[Check]:
     if provider == "claude-cli":
         return _check_claude_cli()
+    if provider == "codex-cli":
+        return _check_codex_cli()
     if provider == "anthropic":
         return _check_anthropic(cfg)
     if provider == "openai":
@@ -139,6 +159,22 @@ def _check_claude_cli() -> list[Check]:
     except Exception:
         checks.append(Check("claude version", WARN, "couldn't run `claude --version`",
                             "Make sure the claude CLI actually runs."))
+    return checks
+
+
+def _check_codex_cli() -> list[Check]:
+    path = shutil.which("codex")
+    if not path:
+        return [Check("codex cli", FAIL, "not found on PATH",
+                      "Install Codex CLI, then run `codex login` once.")]
+    checks = [Check("codex cli", PASS, f"{path} (ensure you've run `codex login` once)")]
+    try:
+        out = subprocess.run([path, "--version"], capture_output=True, timeout=8)
+        ver = out.stdout.decode("utf-8", "replace").strip()
+        checks.append(Check("codex version", PASS, ver or "ok"))
+    except Exception:
+        checks.append(Check("codex version", WARN, "couldn't run `codex --version`",
+                            "Make sure the codex CLI actually runs."))
     return checks
 
 
@@ -242,6 +278,8 @@ def run_checks(cfg, *, provider: str, serial: str | None, model: str | None = No
     checks = [check_adb(adb)]
     dev = check_device(adb, serial, connect_timeout=connect_timeout)
     checks.append(dev)
+    if dev.status == PASS:
+        checks.append(check_lock(adb, cfg))
     if include_screenshot:
         if dev.status == PASS:
             checks.append(check_screenshot(Device(adb=adb, max_long_edge=max_long_edge)))

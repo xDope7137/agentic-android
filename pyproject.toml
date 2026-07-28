@@ -1,7 +1,7 @@
 [project]
 name = "agentic-android"
 version = "0.1.0"
-description = "Drive an Android device with any LLM (Claude, OpenAI, Ollama, LM Studio) over ADB + uiautomator."
+description = "Drive an Android device with any LLM (Claude, Codex, OpenAI, Ollama, LM Studio) over ADB + uiautomator."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]

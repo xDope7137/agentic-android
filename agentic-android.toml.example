@@ -12,6 +12,7 @@
 
 # Which brain drives the phone?
 #   "claude-cli" → use your logged-in `claude` CLI. NO API key needed. (live chat)
+#   "codex-cli"  → use your logged-in `codex` CLI.  NO API key needed. (live chat)
 #   "anthropic"  → Anthropic API.            Needs [anthropic] api_key.
 #   "openai"     → OpenAI API or ANY OpenAI-compatible server (local, OpenRouter,
 #                  Azure, Groq, …).          Needs [openai] api_key + base_url.
@@ -22,6 +23,12 @@ provider = "claude-cli"
 # Your device's adb id. Run `python -m agentic_android --list-devices` to find it.
 # A networked emulator looks like "192.168.1.79:5555".
 serial = ""                       # e.g. "192.168.1.79:5555" or a USB serial (see --list-devices)
+
+# LOCK SCREEN. Wake and unlock the phone automatically when a run needs it (and
+# whenever the agent calls unlock_device). The passcode itself does NOT go here —
+# put it in .env as AGENTIC_ANDROID_PASSCODE so it stays out of version control.
+auto_unlock = true
+unlock_method = "pin"             # "pin" (digits) or "password" (alphanumeric)
 
 
 [agent]
@@ -112,10 +119,16 @@ budget_usd = 0              # 0 = no spend cap
 max_output_tokens = 32000   # high response cap for the chat (also raises MCP-output cap)
 
 
+# ---- provider = "codex-cli" (no API key; uses your Codex CLI login) -------
+[codex_cli]
+# Blank = use your Codex CLI default. Or set a specific model accepted by `codex --model`.
+model = ""
+
+
 # ---- provider = "anthropic" ---------------------------------------------
 [anthropic]
 api_key = ""                       # or leave blank and set env ANTHROPIC_API_KEY
-model   = "claude-opus-4-8"
+model   = "claude-sonnet-4-6"
 vision  = false                    # images off for now (cheaper); see below
 
 

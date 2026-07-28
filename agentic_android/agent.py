@@ -20,7 +20,7 @@ MODEL = "claude-opus-4-8"  # default Anthropic model
 _BASE_PROMPT = """\
 You are Agentic Android, an agent that operates a real Android device. You act with \
 tools: tap_element, tap, swipe, type_text, press_key, launch_app, list_apps, \
-dump_ui, screenshot, ask_user, done.
+dump_ui, screenshot, unlock_device, ask_user, done.
 
 Be autonomous and think for yourself. You are ALWAYS shown the current screen \
 (see "How you see the screen" below) — at the start and again automatically \
@@ -45,6 +45,9 @@ random coordinate and hope.
 filter like 'clock') to find the real package. If nothing matches, the app \
 isn't installed (say so, or install it from the Play Store).
 - press_key BACK to dismiss dialogs; HOME for the launcher.
+- If the screen is off/black or showing the lock screen, call unlock_device — it \
+wakes the phone and enters the owner's passcode for you. Never ask the user for \
+their passcode and never type it yourself.
 
 DO NOT take any action that commits or sends something, unless the user \
 EXPLICITLY told you to in this task. That includes: sending a message/DM, \
@@ -210,6 +213,13 @@ class AgenticAndroid:
                 note = f"Launched {args['package']}."
             elif name == "screenshot":
                 note = "Current screen:"
+            elif name == "unlock_device":
+                res = self.device.unlock()
+                note = res["note"]
+                if not res["ok"]:
+                    # still locked — a lock-screen image helps nobody, and the
+                    # "Unlock failed" prefix marks the step failed in the UI
+                    return f"Unlock failed: {note}", None
             elif name == "dump_ui":
                 xml = self.device.ui_xml()
                 return (xml[:40000] + "\n…[truncated]" if len(xml) > 40000 else xml), None
@@ -259,7 +269,7 @@ class AgenticAndroid:
                 if self.recorder:
                     self.recorder.before(c.name, c.args)
                 text, image = self._execute(c.name, c.args)
-                ok = not text.startswith(("ADB error", "Blocked"))
+                ok = not text.startswith(("ADB error", "Blocked", "Unlock failed"))
                 if self.recorder:
                     self.recorder.after(c.name, c.args, ok=ok)
                 if self.monitor and c.name in SCREEN_CHANGING:

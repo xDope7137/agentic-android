@@ -7,6 +7,12 @@ REM First run creates its own virtualenv and installs everything.
 setlocal
 cd /d "%~dp0"
 
+REM The agent's replies can contain emoji. The Windows console default (cp1252)
+REM cannot encode those, and the failure kills the reader and takes the agent
+REM down with it. Force UTF-8 I/O for every entry point.
+set "PYTHONUTF8=1"
+set "PYTHONIOENCODING=utf-8"
+
 REM Use a separate venv from the Linux .venv (the folder is shared across OSes).
 set "VENV=.venv-win"
 set "PY=%VENV%\Scripts\python.exe"
