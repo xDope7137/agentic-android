@@ -7,7 +7,7 @@ license = "MIT"
 license-files = ["LICENSE"]
 authors = [{ name = "Bhavik Patel" }]
 requires-python = ">=3.10"
-dependencies = ["adbutils>=2.0", "mcp>=1.0", "defusedxml>=0.7"]
+dependencies = ["adbutils>=2.0", "mcp>=1.2,<2", "defusedxml>=0.7"]
 
 [project.optional-dependencies]
 anthropic = ["anthropic>=0.69"]                 # provider = "anthropic"

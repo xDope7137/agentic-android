@@ -1,6 +1,6 @@
 # Core — device control + the claude-cli chat (brain = your `claude` CLI)
 adbutils>=2.0            # ships a bundled adb binary, so no system adb is needed
-mcp>=1.0                 # MCP server that exposes device tools to the claude agent
+mcp>=1.2,<2              # MCP server that exposes device tools to the claude agent
 defusedxml>=0.7          # safe parse of the UI tree (text mode for non-vision models)
 
 # Brains for the API providers (install the one(s) you use)
